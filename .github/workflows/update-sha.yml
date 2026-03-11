@@ -1,0 +1,145 @@
+# Called by the main milady repo's update-homebrew workflow via repository_dispatch
+# Updates formula and cask with new version + SHA256 hashes
+name: Update Formula & Cask
+
+on:
+  repository_dispatch:
+    types: [update-homebrew]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 2.0.0-alpha.84)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    name: Update Homebrew definitions
+    runs-on: macos-latest
+    steps:
+      - name: Checkout tap repo
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "repository_dispatch" ]]; then
+            VERSION="${{ github.event.client_payload.version }}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Updating to version: $VERSION"
+
+      - name: Compute npm tarball SHA256
+        id: npm_sha
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          URL="https://registry.npmjs.org/miladyai/-/miladyai-${VERSION}.tgz"
+          echo "Downloading: $URL"
+
+          # Retry up to 5 times (npm registry propagation delay)
+          for attempt in 1 2 3 4 5; do
+            HTTP_CODE=$(curl -sL -w '%{http_code}' -o /tmp/npm-tarball.tgz "$URL")
+            if [[ "$HTTP_CODE" == "200" ]]; then
+              SHA=$(shasum -a 256 /tmp/npm-tarball.tgz | awk '{print $1}')
+              echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+              echo "npm tarball SHA256: $SHA"
+              exit 0
+            fi
+            echo "Attempt $attempt: HTTP $HTTP_CODE, retrying in 30s..."
+            sleep 30
+          done
+
+          echo "::error::Failed to download npm tarball after 5 attempts"
+          exit 1
+
+      - name: Compute DMG SHA256 values
+        id: dmg_sha
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          BASE="https://github.com/milady-ai/milady/releases/download/v${VERSION}"
+
+          # Download ARM64 DMG
+          ARM64_URL="${BASE}/canary-macos-arm64-Milady-canary.dmg"
+          echo "Downloading ARM64 DMG: $ARM64_URL"
+          curl -fsSL -o /tmp/arm64.dmg "$ARM64_URL"
+          ARM64_SHA=$(shasum -a 256 /tmp/arm64.dmg | awk '{print $1}')
+          echo "arm64_sha256=$ARM64_SHA" >> "$GITHUB_OUTPUT"
+          echo "ARM64 SHA256: $ARM64_SHA"
+
+          # Download x64 DMG
+          X64_URL="${BASE}/canary-macos-x64-Milady-canary.dmg"
+          echo "Downloading x64 DMG: $X64_URL"
+          curl -fsSL -o /tmp/x64.dmg "$X64_URL"
+          X64_SHA=$(shasum -a 256 /tmp/x64.dmg | awk '{print $1}')
+          echo "x64_sha256=$X64_SHA" >> "$GITHUB_OUTPUT"
+          echo "x64 SHA256: $X64_SHA"
+
+      - name: Update Formula
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          NPM_SHA="${{ steps.npm_sha.outputs.sha256 }}"
+
+          sed -i '' \
+            -e "s|url \"https://registry.npmjs.org/miladyai/-/miladyai-.*\.tgz\"|url \"https://registry.npmjs.org/miladyai/-/miladyai-${VERSION}.tgz\"|" \
+            -e "s|sha256 \".*\"|sha256 \"${NPM_SHA}\"|" \
+            Formula/milaidy.rb
+
+          echo "Updated Formula/milaidy.rb"
+          cat Formula/milaidy.rb
+
+      - name: Update Cask
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          ARM64_SHA="${{ steps.dmg_sha.outputs.arm64_sha256 }}"
+          X64_SHA="${{ steps.dmg_sha.outputs.x64_sha256 }}"
+
+          # Update version
+          sed -i '' "s|version \".*\"|version \"${VERSION}\"|" Casks/milaidy.rb
+
+          # Update ARM64 SHA (first sha256 in on_arm block)
+          # Use Python for reliable multi-line editing
+          python3 << 'PYEOF'
+          import re
+          with open("Casks/milaidy.rb", "r") as f:
+              content = f.read()
+
+          # Replace SHA in on_arm block
+          content = re.sub(
+              r'(on_arm do\s*\n\s*sha256 ")[^"]*(")',
+              rf'\g<1>'"$ARM64_SHA"r'\2',
+              content
+          )
+          # Replace SHA in on_intel block
+          content = re.sub(
+              r'(on_intel do\s*\n\s*sha256 ")[^"]*(")',
+              rf'\g<1>'"$X64_SHA"r'\2',
+              content
+          )
+
+          with open("Casks/milaidy.rb", "w") as f:
+              f.write(content)
+          PYEOF
+
+          echo "Updated Casks/milaidy.rb"
+          cat Casks/milaidy.rb
+
+      - name: Test formula syntax
+        run: |
+          brew audit --formula Formula/milaidy.rb || true
+          brew audit --cask Casks/milaidy.rb || true
+
+      - name: Commit and push
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/milaidy.rb Casks/milaidy.rb
+          git diff --cached --quiet && { echo "No changes to commit"; exit 0; }
+          git commit -m "Update milaidy to v${VERSION}"
+          git push
